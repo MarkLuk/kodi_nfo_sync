@@ -438,6 +438,8 @@ class NFOSyncService(xbmc.Monitor):
             self.send_batches(lib['refresh'], [{lib['id']: item[lib['id']], 'ignorenfo': False} for item in changed])
 
         # Scan for new items as well. Kodi runs the scan after the refreshes queued above.
+        # UpdateLibrary would cancel a scan that is already running, so let that finish first.
+        self.wait_while_scanning()
         logger.log("Triggering final UpdateLibrary scan for new files...")
         xbmc.executebuiltin('UpdateLibrary(video)')
         self.wait_for_scan()
