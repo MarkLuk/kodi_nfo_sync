@@ -5,10 +5,34 @@ import xbmcgui
 import xbmcvfs
 import time
 import json
-from datetime import datetime, timedelta
+from datetime import datetime
 
 ADDON_ID = 'service.library.nfosync'
 ADDON = xbmcaddon.Addon()
+
+# Seconds to wait before retrying a task
+RETRY_POSTPONED = 60
+RETRY_SHARES_UNAVAILABLE = 300
+
+# Everything a Full Refresh handles. TV shows have no watched status of their own ('set' is None).
+WATCHED_PROPERTIES = ['playcount', 'resume', 'lastplayed']
+LIBRARY_TYPES = [
+    {'kind': 'movie', 'label': 'Movies', 'key': 'movies', 'id': 'movieid', 'get': 'VideoLibrary.GetMovies',
+     'refresh': 'VideoLibrary.RefreshMovie', 'set': 'VideoLibrary.SetMovieDetails',
+     'properties': ['file']},
+    {'kind': 'musicvideo', 'label': 'Music Videos', 'key': 'musicvideos', 'id': 'musicvideoid', 'get': 'VideoLibrary.GetMusicVideos',
+     'refresh': 'VideoLibrary.RefreshMusicVideo', 'set': 'VideoLibrary.SetMusicVideoDetails',
+     'properties': ['file']},
+    {'kind': 'tvshow', 'label': 'TV Shows', 'key': 'tvshows', 'id': 'tvshowid', 'get': 'VideoLibrary.GetTVShows',
+     'refresh': 'VideoLibrary.RefreshTVShow', 'set': None,
+     'properties': ['file']},
+    {'kind': 'episode', 'label': 'Episodes', 'key': 'episodes', 'id': 'episodeid', 'get': 'VideoLibrary.GetEpisodes',
+     'refresh': 'VideoLibrary.RefreshEpisode', 'set': 'VideoLibrary.SetEpisodeDetails',
+     'properties': ['file', 'season', 'episode']},
+]
+
+class ImportIncomplete(Exception):
+    """The import could not check the whole library, so it must not count as done."""
 
 class Logger:
     def log(self, msg, level=xbmc.LOGINFO):
@@ -20,7 +44,7 @@ class Logger:
             xbmc.log(f"[{ADDON_ID}] {sanitized}", level)
 
     def notify(self, header, message, icon=xbmcgui.NOTIFICATION_INFO, time=5000):
-        if ADDON.getSettingBool('show_notifications'):
+        if ADDON.getSettingBool('show_notifications') and not xbmc.Player().isPlayingVideo():
             xbmcgui.Dialog().notification(header, message, icon, time)
 
 logger = Logger()
@@ -69,6 +93,11 @@ class NFOSyncService(xbmc.Monitor):
         self.next_run_import = 0
         self.next_run_export = 0
         self.next_run_clean = 0
+        self.clean_pending = False # An "After Import" clean-up is waiting for playback to stop
+        self.not_started_reason = ''
+        self.update_schedule()
+
+    def onSettingsChanged(self):
         self.update_schedule()
 
     def update_schedule(self):
@@ -102,6 +131,8 @@ class NFOSyncService(xbmc.Monitor):
                 self.next_run_clean = time.time() + 60
             else:
                 self.next_run_clean = last_run + (interval * 3600)
+        elif ADDON.getSettingBool('clean_enabled') and self.clean_pending:
+            self.next_run_clean = time.time() + RETRY_POSTPONED
         else:
             self.next_run_clean = 0
 
@@ -124,49 +155,50 @@ class NFOSyncService(xbmc.Monitor):
         while xbmc.getCondVisibility('Library.IsScanningVideo') and not self.abortRequested():
             xbmc.sleep(1000)
 
-    def should_refresh(self, file_path, last_run):
-        # Determine NFO path
+    def find_nfos(self, kind, file_path):
+        """Returns the item's folder and the NFO paths that may belong to it."""
+        sep = '/' if '://' in file_path else os.path.sep
+
+        if kind == 'tvshow':
+            folder = file_path.rstrip('/\\') + sep
+            return folder, [folder + 'tvshow.nfo']
+
+        is_stack = file_path.startswith('stack://')
+        if is_stack:
+            # stack://<file 1> , <file 2> (commas inside file names are doubled)
+            file_path = file_path[len('stack://'):].split(' , ')[0].replace(',,', ',')
+
+        folder = os.path.dirname(file_path).rstrip('/\\') + sep
+        base = os.path.splitext(file_path)[0]
+        nfos = [base + '.nfo']
+        if kind != 'episode':
+            nfos.append(folder + 'movie.nfo')
+        if is_stack:
+            # The NFO may be named after the title without the part suffix: "Movie.nfo" for "Movie.cd1.mkv"
+            first_name = os.path.basename(base).lower()
+            for name in xbmcvfs.listdir(folder)[1]:
+                title, ext = os.path.splitext(name)
+                if ext.lower() == '.nfo' and first_name.startswith(title.lower()) and folder + name not in nfos:
+                    nfos.append(folder + name)
+        return folder, nfos
+
+    def should_refresh(self, kind, file_path, last_run):
         if not file_path: return False
 
-        # Determine base path and extension
-        base, ext = os.path.splitext(file_path)
-        candidates = []
-
-        # 1. Exact match: /path/movie.mkv -> /path/movie.nfo
-        candidates.append(base + '.nfo')
-
-        # 2. Movie NFO in parent dir: /path/movie.mkv -> /path/movie.nfo
-        parent_dir = os.path.dirname(file_path)
-
-        # Handle URL separators (/) vs OS separators (\ on Windows) correctly
-        if '://' in file_path:
-            sep = '/'
-            # Ensure no double slashes except protocol
-            parent_dir = parent_dir.rstrip('/\\')
-        else:
-            sep = os.path.sep
-
-        candidates.append(parent_dir + sep + 'movie.nfo')
-
-        # 3. TV Show NFO (usually file_path is the show dir or similar)
-        # Note: file_path here comes from 'file' property of GetTVShows/GetMovies
-        if '://' in file_path:
-             candidates.append(file_path.rstrip('/\\') + sep + 'tvshow.nfo')
-        else:
-             candidates.append(os.path.join(file_path, 'tvshow.nfo'))
-
-        for nfo_path in candidates:
+        folder, nfos = self.find_nfos(kind, file_path)
+        found = False
+        for nfo_path in nfos:
             if xbmcvfs.exists(nfo_path):
-                try:
-                    stats = xbmcvfs.Stat(nfo_path)
-                    mtime = stats.st_mtime()
+                mtime = xbmcvfs.Stat(nfo_path).st_mtime()
+                if mtime > last_run:
+                    logger.log(f"DETECTED CHANGE: {nfo_path} (mtime {mtime} > last_run {last_run})")
+                    return True
+                if mtime > 0:
+                    found = True
 
-                    if mtime > last_run:
-                        logger.log(f"DETECTED CHANGE: {nfo_path} (mtime {mtime} > last_run {last_run})")
-                        return True
-                except Exception as e:
-                    logger.log(f"Error checking NFO {nfo_path}: {e}", xbmc.LOGWARNING)
-                    pass
+        # An unreachable NFO looks the same as a missing one, so make sure the share is still there
+        if not found and not xbmcvfs.exists(folder) and not self.are_shares_available():
+            raise ImportIncomplete("Share became unavailable while checking NFOs")
 
         return False
 
@@ -218,25 +250,44 @@ class NFOSyncService(xbmc.Monitor):
         if self.acquire_lock():
             try:
                 if xbmc.Player().isPlaying():
+                    self.not_started_reason = "Media is playing"
                     logger.log("Media is playing. Postponing task.")
+                    self.release_lock()
                     return False
                 self.wait_while_scanning()
-                if self.abortRequested(): return False
+                if self.abortRequested():
+                    self.release_lock()
+                    return False
+                # Playback may have started while waiting for the scan
+                if xbmc.Player().isPlaying():
+                    self.not_started_reason = "Media is playing"
+                    logger.log("Media started playing. Postponing task.")
+                    self.release_lock()
+                    return False
                 return True
             except:
                 self.release_lock()
                 raise
         else:
+            self.not_started_reason = "Another task is in progress"
             logger.log("Task ignored: Another task is already in progress.")
             return False
 
+    # The run_* methods return False if the task could not start (see not_started_reason)
     def run_import(self):
         if not self.check_preconditions():
             # Postpone
-            self.next_run_import = time.time() + 60
-            return
+            self.next_run_import = time.time() + RETRY_POSTPONED
+            return False
 
+        completed = False
         try:
+            # Without the shares every NFO looks unchanged
+            if not self.are_shares_available():
+                self.not_started_reason = "Share not available"
+                logger.log("Import postponed because one or more shares are unavailable.", xbmc.LOGWARNING)
+                return False
+
             import_type_str = ADDON.getSetting('import_type')
             logger.log(f"Starting Import. Type: {import_type_str}")
             logger.notify("NFO Sync", "Starting Import", xbmcgui.NOTIFICATION_INFO)
@@ -252,58 +303,74 @@ class NFOSyncService(xbmc.Monitor):
             elif import_type_str == "Full Refresh":
                 self.refresh_library()
 
+            if self.abortRequested():
+                raise ImportIncomplete("Kodi is shutting down")
+
             set_last_run('last_run_import', start_time)
+            completed = True
             logger.log("Import Completed")
             logger.notify("NFO Sync", "Import Completed", xbmcgui.NOTIFICATION_INFO)
 
-            # Check for chained Clean-up
-            if ADDON.getSettingBool('clean_enabled') and ADDON.getSetting('clean_schedule_type') == 'After Import':
-                logger.log("Triggering Clean-up after Import...")
-                self.release_lock()
-                self.run_clean()
-                return
+        except ImportIncomplete as e:
+            # last_run stays unchanged, so the next import checks the same NFOs again
+            logger.log(f"Import incomplete, will retry: {e}", xbmc.LOGWARNING)
+            logger.notify("NFO Sync", "Import Incomplete, Will Retry", xbmcgui.NOTIFICATION_WARNING)
 
         finally:
             self.release_lock()
             self.update_schedule()
+            if not completed:
+                self.next_run_import = time.time() + RETRY_SHARES_UNAVAILABLE
+
+        # Check for chained Clean-up
+        if completed and ADDON.getSettingBool('clean_enabled') and ADDON.getSetting('clean_schedule_type') == 'After Import':
+            logger.log("Triggering Clean-up after Import...")
+            self.run_clean()
+
+        return True
 
     def run_export(self):
         if not self.check_preconditions():
-            self.next_run_export = time.time() + 60
-            return
+            self.next_run_export = time.time() + RETRY_POSTPONED
+            return False
 
         try:
             logger.log("Starting Export")
             logger.notify("NFO Sync", "Starting Export", xbmcgui.NOTIFICATION_INFO)
             start_time = time.time()
 
-            # ExportLibrary(video, true, true, true, true)
-            xbmc.executebuiltin('ExportLibrary(video,true,true,true,true)')
-            logger.log("Triggered ExportLibrary")
+            # ExportLibrary(video, true, true, true, true), waiting until it is done
+            xbmc.executebuiltin('ExportLibrary(video,true,true,true,true)', True)
 
             set_last_run('last_run_export', start_time)
-            logger.log("Export Triggered/Completed")
+            logger.log("Export Completed")
             logger.notify("NFO Sync", "Export Completed", xbmcgui.NOTIFICATION_INFO)
 
         finally:
             self.release_lock()
             self.update_schedule()
 
+        return True
+
     def run_clean(self):
         if not self.check_preconditions():
-            if ADDON.getSetting('clean_schedule_type') == 'On Schedule':
-                self.next_run_clean = time.time() + 60
-            return
+            self.clean_pending = True
+            self.next_run_clean = time.time() + RETRY_POSTPONED
+            return False
+
+        self.clean_pending = False
 
         # Check sources if enabled
         if ADDON.getSettingBool('clean_check_sources') and not self.are_shares_available():
             logger.log("Clean-up aborted because one or more shares are unavailable.", xbmc.LOGWARNING)
             logger.notify("NFO Sync", "Clean-up Aborted (Missing Shares)", xbmcgui.NOTIFICATION_WARNING)
-            # Retry later? Or just skip?
-            # If we skip, it will run again on next schedule.
-            # If scheduled type is After Import, it won't run until next import.
-            # If checking preconditions failed we deferred by 60s. Here maybe we just return.
-            return
+            # Skip this run: try again after a full interval, or after the next import.
+            if ADDON.getSetting('clean_schedule_type') == 'On Schedule':
+                self.next_run_clean = time.time() + (get_setting_int('clean_interval') * 3600)
+            else:
+                self.next_run_clean = 0
+            self.release_lock()
+            return True
 
         try:
             logger.log("Starting Clean-up")
@@ -321,245 +388,96 @@ class NFOSyncService(xbmc.Monitor):
             self.release_lock()
             self.update_schedule()
 
+        return True
+
+    def get_items(self, lib, properties):
+        response = json_rpc(lib['get'], {'properties': properties})
+        if 'result' not in response:
+            raise ImportIncomplete(f"{lib['get']} failed: {response.get('error')}")
+        return response['result'].get(lib['key'], [])
+
+    def item_key(self, item):
+        # Refreshing gives an item a new library ID, so items are recognised by file.
+        # Season and episode tell apart the episodes of a multi-episode file.
+        return (item['file'], item.get('season'), item.get('episode'))
+
     def refresh_library(self):
         logger.log("Starting Library Refresh (JSON-RPC) - Smart Mode")
 
-        BATCH_SIZE = 5000
         last_run = get_last_run('last_run_import')
-
         use_smart_sync = ADDON.getSettingBool('import_smart_sync')
-        # Removed experimental rescan option
+        preserve_watched = ADDON.getSettingBool('import_preserve_watched')
 
-        logger.log(f"Smart Sync Enabled: {use_smart_sync}")
-
+        logger.log(f"Smart Sync Enabled: {use_smart_sync}, Preserve Watched Status: {preserve_watched}")
         if use_smart_sync:
             logger.log(f"Checking for NFOs modified since timestamp: {last_run}")
         else:
             logger.log("Smart Sync disabled. Forcing refresh of ALL items.")
 
-        preserve_watched = ADDON.getSettingBool('import_preserve_watched')
-        preserved_movies = {}
-        preserved_episodes = {}
-        preserved_musicvideos = {}
+        # Check everything first, so that nothing is changed if a share goes away halfway
+        to_refresh = []
+        for lib in LIBRARY_TYPES:
+            properties = lib['properties'] + (WATCHED_PROPERTIES if lib['set'] else [])
+            items = self.get_items(lib, properties)
+            logger.log(f"Analyzing {len(items)} {lib['label']} for changes...")
 
-        if preserve_watched:
-            logger.log("Preserve Watched Status enabled. Capturing current status...")
+            changed = []
+            for item in items:
+                if self.abortRequested():
+                    raise ImportIncomplete("Kodi is shutting down")
+                if use_smart_sync and last_run > 0 and not self.should_refresh(lib['kind'], item['file'], last_run):
+                    continue
+                changed.append(item)
 
-        # Refresh Movies
-        movies = json_rpc('VideoLibrary.GetMovies', {'properties': ['file', 'playcount', 'resume', 'lastplayed']})
-        if 'result' in movies and 'movies' in movies['result']:
-            batch = []
-            total = len(movies['result']['movies'])
-            skipped = 0
-            count_processed = 0
+            logger.log(f"=== {lib['label']} Report: Total {len(items)}, Processed {len(changed)}, Skipped {len(items) - len(changed)} ===")
+            to_refresh.append((lib, changed))
 
-            logger.log(f"Analyzing {total} movies for changes...")
+        for lib, changed in to_refresh:
+            for item in changed:
+                logger.log(f"Queuing refresh for: {item['label']}")
+            self.send_batches(lib['refresh'], [{lib['id']: item[lib['id']], 'ignorenfo': False} for item in changed])
 
-            for i, movie in enumerate(movies['result']['movies']):
-                if self.abortRequested(): break
+        # Scan for new items as well. Kodi runs the scan after the refreshes queued above.
+        logger.log("Triggering final UpdateLibrary scan for new files...")
+        xbmc.executebuiltin('UpdateLibrary(video)')
+        self.wait_for_scan()
 
-                # Smart Sync Check
-                if use_smart_sync and last_run > 0:
-                    if not self.should_refresh(movie['file'], last_run):
-                        skipped += 1
-                        continue
-
-                # Preserve Status
-                if preserve_watched:
-                    if movie.get('playcount', 0) > 0 or movie.get('resume', {}).get('position', 0) > 0:
-                        preserved_movies[movie['movieid']] = {
-                            'playcount': movie.get('playcount', 0),
-                            'resume': movie.get('resume', {}),
-                            'lastplayed': movie.get('lastplayed', ''),
-                            'file': movie.get('file')
-                        }
-
-                movie_id = movie['movieid']
-                count_processed += 1
-
-                logger.log(f"Queuing refresh for: {movie['label']}")
-                batch.append({
-                    'jsonrpc': '2.0',
-                    'method': 'VideoLibrary.RefreshMovie',
-                    'params': {'movieid': movie_id, 'ignorenfo': False},
-                    'id': i
-                })
-
-                if len(batch) >= BATCH_SIZE:
-                    logger.log(f"Sending batch of {len(batch)} movies...")
-                    json_rpc_batch(batch)
-                    batch = []
-
-            if batch:
-                logger.log(f"Sending remaining batch of {len(batch)} movies...")
-                json_rpc_batch(batch)
-
-            logger.log(f"=== Movies Report: Total {total}, Processed {count_processed}, Skipped {skipped} ===")
-
-        # Refresh Music Videos
-        musicvideos = json_rpc('VideoLibrary.GetMusicVideos', {'properties': ['file', 'playcount', 'resume', 'lastplayed']})
-        if 'result' in musicvideos and 'musicvideos' in musicvideos['result']:
-            batch = []
-            total = len(musicvideos['result']['musicvideos'])
-            skipped = 0
-            count_processed = 0
-
-            logger.log(f"Analyzing {total} Music Videos for changes...")
-
-            for i, mv in enumerate(musicvideos['result']['musicvideos']):
-                if self.abortRequested(): break
-
-                # Smart Sync Check
-                if use_smart_sync and last_run > 0:
-                    if not self.should_refresh(mv['file'], last_run):
-                        skipped += 1
-                        continue
-
-                # Preserve Status
-                if preserve_watched:
-                    if mv.get('playcount', 0) > 0 or mv.get('resume', {}).get('position', 0) > 0:
-                        preserved_musicvideos[mv['musicvideoid']] = {
-                            'playcount': mv.get('playcount', 0),
-                            'resume': mv.get('resume', {}),
-                            'lastplayed': mv.get('lastplayed', ''),
-                            'file': mv.get('file')
-                        }
-
-                mv_id = mv['musicvideoid']
-                count_processed += 1
-
-                logger.log(f"Queuing refresh for: {mv['label']}")
-                batch.append({
-                    'jsonrpc': '2.0',
-                    'method': 'VideoLibrary.RefreshMusicVideo',
-                    'params': {'musicvideoid': mv_id, 'ignorenfo': False},
-                    'id': i
-                })
-
-                if len(batch) >= BATCH_SIZE:
-                    logger.log(f"Sending batch of {len(batch)} Music Videos...")
-                    json_rpc_batch(batch)
-                    batch = []
-
-            if batch:
-                logger.log(f"Sending remaining batch of {len(batch)} Music Videos...")
-                json_rpc_batch(batch)
-
-            logger.log(f"=== Music Videos Report: Total {total}, Processed {count_processed}, Skipped {skipped} ===")
-
-        # Refresh TV Shows
-        shows = json_rpc('VideoLibrary.GetTVShows', {'properties': ['file']})
-        if 'result' in shows and 'tvshows' in shows['result']:
-            batch = []
-            total = len(shows['result']['tvshows'])
-            skipped = 0
-            count_processed = 0
-
-            logger.log(f"Analyzing {total} TV Shows for changes...")
-
-            for i, show in enumerate(shows['result']['tvshows']):
-                if self.abortRequested(): break
-
-                 # Smart Sync Check
-                if use_smart_sync and last_run > 0:
-                    if not self.should_refresh(show['file'], last_run):
-                        skipped += 1
-                        continue
-
-                # Preserve Status (Episodes)
-                if preserve_watched:
-                    # Fetch episodes for this show
-                    episodes = json_rpc('VideoLibrary.GetEpisodes', {'tvshowid': show['tvshowid'], 'properties': ['playcount', 'resume', 'lastplayed', 'file']})
-                    if 'result' in episodes and 'episodes' in episodes['result']:
-                         for ep in episodes['result']['episodes']:
-                             if ep.get('playcount', 0) > 0 or ep.get('resume', {}).get('position', 0) > 0:
-                                 preserved_episodes[ep['episodeid']] = {
-                                     'playcount': ep.get('playcount', 0),
-                                     'resume': ep.get('resume', {}),
-                                     'lastplayed': ep.get('lastplayed', ''),
-                                     'file': ep.get('file')
-                                 }
-
-                tvshow_id = show['tvshowid']
-                count_processed += 1
-
-                logger.log(f"Queuing refresh for: {show['label']}")
-                batch.append({
-                    'jsonrpc': '2.0',
-                    'method': 'VideoLibrary.RefreshTVShow',
-                    'params': {'tvshowid': tvshow_id, 'ignorenfo': False},
-                    'id': i
-                })
-
-                if len(batch) >= BATCH_SIZE:
-                    logger.log(f"Sending batch of {len(batch)} TV Shows...")
-                    json_rpc_batch(batch)
-                    batch = []
-
-            if batch:
-                logger.log(f"Sending remaining batch of {len(batch)} TV Shows...")
-                json_rpc_batch(batch)
-
-            logger.log(f"=== TV Shows Report: Total {total}, Processed {count_processed}, Skipped {skipped} ===")
-
-        # Allow basic scan for new items as well
-        if not self.abortRequested():
-            logger.log("Triggering final UpdateLibrary scan for new files...")
-            xbmc.executebuiltin('UpdateLibrary(video)')
-            self.wait_for_scan()
-
-        # Restore Watched Status
         if preserve_watched:
             logger.log("Restoring Watched Status...")
-            # Movies
-            if preserved_movies:
-                logger.log(f"Restoring status for {len(preserved_movies)} Movies...")
-                batch = []
-                for mid, data in preserved_movies.items():
-                    batch.append({
-                        'jsonrpc': '2.0',
-                        'method': 'VideoLibrary.SetMovieDetails',
-                        'params': {'movieid': mid, 'playcount': data['playcount'], 'resume': data['resume'], 'lastplayed': data['lastplayed']},
-                        'id': mid
-                    })
-                    if len(batch) >= 100:
-                         json_rpc_batch(batch)
-                         batch = []
-                if batch: json_rpc_batch(batch)
-
-            # Music Videos
-            if preserved_musicvideos:
-                logger.log(f"Restoring status for {len(preserved_musicvideos)} Music Videos...")
-                batch = []
-                for mvid, data in preserved_musicvideos.items():
-                    batch.append({
-                        'jsonrpc': '2.0',
-                        'method': 'VideoLibrary.SetMusicVideoDetails',
-                        'params': {'musicvideoid': mvid, 'playcount': data['playcount'], 'resume': data['resume'], 'lastplayed': data['lastplayed']},
-                        'id': mvid
-                    })
-                    if len(batch) >= 100:
-                         json_rpc_batch(batch)
-                         batch = []
-                if batch: json_rpc_batch(batch)
-
-            # Episodes
-            if preserved_episodes:
-                logger.log(f"Restoring status for {len(preserved_episodes)} Episodes...")
-                batch = []
-                for epid, data in preserved_episodes.items():
-                    batch.append({
-                        'jsonrpc': '2.0',
-                        'method': 'VideoLibrary.SetEpisodeDetails',
-                        'params': {'episodeid': epid, 'playcount': data['playcount'], 'resume': data['resume'], 'lastplayed': data['lastplayed']},
-                        'id': epid
-                    })
-                    if len(batch) >= 100:
-                         json_rpc_batch(batch)
-                         batch = []
-                if batch: json_rpc_batch(batch)
-
+            for lib, changed in to_refresh:
+                if lib['set']:
+                    self.restore_watched(lib, changed)
             logger.log("Watched Status Restoration Completed.")
+
+        if not self.are_shares_available():
+            raise ImportIncomplete("Share became unavailable during the refresh")
+
+    def restore_watched(self, lib, items):
+        watched = [i for i in items if i.get('playcount', 0) > 0 or i.get('resume', {}).get('position', 0) > 0]
+        if not watched:
+            return
+
+        logger.log(f"Restoring status for {len(watched)} {lib['label']}...")
+        new_ids = {self.item_key(i): i[lib['id']] for i in self.get_items(lib, lib['properties'])}
+        params = []
+        for item in watched:
+            new_id = new_ids.get(self.item_key(item))
+            if new_id is None:
+                logger.log(f"Cannot restore status, no longer in library: {item['label']}", xbmc.LOGWARNING)
+                continue
+            details = {name: item[name] for name in WATCHED_PROPERTIES if name in item}
+            details[lib['id']] = new_id
+            params.append(details)
+        self.send_batches(lib['set'], params)
+
+    def send_batches(self, method, params_list, size=100):
+        for start in range(0, len(params_list), size):
+            batch = [{'jsonrpc': '2.0', 'method': method, 'params': params, 'id': start + i}
+                     for i, params in enumerate(params_list[start:start + size])]
+            for response in json_rpc_batch(batch):
+                if 'error' in response:
+                    logger.log(f"{method} failed: {response}", xbmc.LOGWARNING)
+
     def run(self):
         logger.log("Service Started")
 

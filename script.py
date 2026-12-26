@@ -10,10 +10,14 @@ if __name__ == '__main__':
         service = NFOSyncService()
         if ret == 0:
             logger.log("Manual Trigger: Import")
-            service.run_import()
+            started = service.run_import()
         elif ret == 1:
             logger.log("Manual Trigger: Export")
-            service.run_export()
+            started = service.run_export()
         elif ret == 2:
             logger.log("Manual Trigger: Clean")
-            service.run_clean()
+            started = service.run_clean()
+
+        # The user just asked for this, so answer even during playback
+        if not started:
+            xbmcgui.Dialog().notification('NFO Sync', f'Not started: {service.not_started_reason}', xbmcgui.NOTIFICATION_WARNING)
